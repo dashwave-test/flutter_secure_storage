@@ -217,6 +217,13 @@ class FlutterSecureStorage {
     }
     
     private func validateQueryParameters(params: KeychainQueryParameters) throws {
+        // Synchronizable checks
+        if params.isSynchronizable == true {
+            if params.accessGroup != nil {
+                throw OSSecError(status: errSecParam, message: "Cannot use kSecAttrSynchronizable with kSecAttrAccessGroup.")
+            }
+        }
+
         // Match limit
         if params.resultLimit == 1, params.shouldReturnData == true {
             throw OSSecError(status: errSecParam, message: "Cannot use kSecMatchLimitAll when expecting a single result with kSecReturnData.")
@@ -239,7 +246,9 @@ class FlutterSecureStorage {
         /// Helper function to query the keychain.
         func queryKeychain(withSynchronizable synchronizable: Bool?) -> OSStatus {
             var modifiedParams = params
-            modifiedParams.isSynchronizable = synchronizable // Modify the synchronizable parameter for the query.
+            if params.accessGroup == nil {
+                modifiedParams.isSynchronizable = synchronizable // Modify the synchronizable parameter for the query.
+            }
             modifiedParams.shouldReturnData = false              // Ensuring no data is returned.
             let query = baseQuery(from: modifiedParams)
             return SecItemCopyMatching(query as CFDictionary, nil)
