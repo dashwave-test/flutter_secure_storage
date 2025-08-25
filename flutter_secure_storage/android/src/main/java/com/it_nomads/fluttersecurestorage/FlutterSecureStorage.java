@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
+import android.os.Build;
 
 import androidx.annotation.NonNull;
 
@@ -31,10 +32,12 @@ public class FlutterSecureStorage {
     private static final String PREF_OPTION_PREFIX = "preferencesKeyPrefix";
     private static final String PREF_OPTION_DELETE_ON_FAILURE = "resetOnError";
     private static final String PREF_KEY_MIGRATED = "preferencesMigrated";
+    private static final String PREF_OPTION_FALLBACK_TO_LEGACY = "fallbackToLegacy";
     @NonNull
     private final SharedPreferences encryptedPreferences;
     @NonNull
     private String preferencesKeyPrefix = DEFAULT_KEY_PREFIX;
+    private boolean usedLegacyStorage = false;
 
     public FlutterSecureStorage(Context context, Map<String, Object> options) throws GeneralSecurityException, IOException {
         String sharedPreferencesName = DEFAULT_PREF_NAME;
@@ -58,6 +61,14 @@ public class FlutterSecureStorage {
             var value = options.get(PREF_OPTION_DELETE_ON_FAILURE);
             if (value instanceof String) {
                 deleteOnFailure = Boolean.parseBoolean((String) value);
+            }
+        }
+
+        boolean fallbackToLegacy = true;
+        if (options.containsKey(PREF_OPTION_FALLBACK_TO_LEGACY)) {
+            var value = options.get(PREF_OPTION_FALLBACK_TO_LEGACY);
+            if (value instanceof String) {
+                fallbackToLegacy = Boolean.parseBoolean((String) value);
             }
         }
 
@@ -111,6 +122,19 @@ public class FlutterSecureStorage {
             }
             return encryptedPreferences;
         } catch (GeneralSecurityException | IOException e) {
+            boolean fallbackToLegacy = true;
+            if (options.containsKey(PREF_OPTION_FALLBACK_TO_LEGACY)) {
+                var value = options.get(PREF_OPTION_FALLBACK_TO_LEGACY);
+                if (value instanceof String) {
+                    fallbackToLegacy = Boolean.parseBoolean((String) value);
+                }
+            }
+
+            if (fallbackToLegacy) {
+                Log.w(TAG, "EncryptedSharedPreferences initialization failed, falling back to legacy storage", e);
+                usedLegacyStorage = true;
+                return context.getSharedPreferences(sharedPreferencesName, Context.MODE_PRIVATE);
+            }
 
             if (!deleteOnFailure) {
                 Log.w(TAG, "initialization failed, resetOnError false, so throwing exception.", e);
@@ -130,6 +154,21 @@ public class FlutterSecureStorage {
     }
 
     private SharedPreferences initializeEncryptedSharedPreferencesManager(Context context, String sharedPreferencesName) throws GeneralSecurityException, IOException {
+        // For Android 10 (API 29) devices that might have issues with keystore
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            try {
+                return createEncryptedSharedPreferences(context, sharedPreferencesName);
+            } catch (GeneralSecurityException | IOException e) {
+                Log.w(TAG, "Failed to initialize with standard parameters on Android 10, trying with modified parameters", e);
+                // Try with a different key configuration that might be more compatible
+                return createEncryptedSharedPreferencesWithFallbackParameters(context, sharedPreferencesName);
+            }
+        } else {
+            return createEncryptedSharedPreferences(context, sharedPreferencesName);
+        }
+    }
+    
+    private SharedPreferences createEncryptedSharedPreferences(Context context, String sharedPreferencesName) throws GeneralSecurityException, IOException {
         MasterKey masterKey = new MasterKey.Builder(context)
                 .setKeyGenParameterSpec(new KeyGenParameterSpec.Builder(
                         MasterKey.DEFAULT_MASTER_KEY_ALIAS,
@@ -137,6 +176,31 @@ public class FlutterSecureStorage {
                         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                         .setKeySize(256)
+                        .build())
+                .build();
+
+        return EncryptedSharedPreferences.create(
+                context,
+                sharedPreferencesName,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        );
+    }
+    
+    private SharedPreferences createEncryptedSharedPreferencesWithFallbackParameters(Context context, String sharedPreferencesName) throws GeneralSecurityException, IOException {
+        // Use a different key alias to avoid conflicts
+        String fallbackKeyAlias = MasterKey.DEFAULT_MASTER_KEY_ALIAS + "_fallback";
+        
+        MasterKey masterKey = new MasterKey.Builder(context, fallbackKeyAlias)
+                .setKeyGenParameterSpec(new KeyGenParameterSpec.Builder(
+                        fallbackKeyAlias,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        // Don't set user authentication or strongbox options
+                        .setRandomizedEncryptionRequired(false) // Try with this set to false
                         .build())
                 .build();
 
@@ -159,6 +223,12 @@ public class FlutterSecureStorage {
         int failed = 0;
 
         try {
+            if (usedLegacyStorage) {
+                // If we're using legacy storage, we don't need to migrate
+                target.edit().putBoolean(PREF_KEY_MIGRATED, true).apply();
+                return;
+            }
+            
             StorageCipher cipher = new StorageCipherFactory(source, options).getSavedStorageCipher(context);
 
             for (Map.Entry<String, ?> entry : sourceEntries.entrySet()) {
