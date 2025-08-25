@@ -239,7 +239,10 @@ class FlutterSecureStorage {
         /// Helper function to query the keychain.
         func queryKeychain(withSynchronizable synchronizable: Bool?) -> OSStatus {
             var modifiedParams = params
-            modifiedParams.isSynchronizable = synchronizable // Modify the synchronizable parameter for the query.
+            // Only set synchronizable if there's no access group
+            if params.accessGroup == nil {
+                modifiedParams.isSynchronizable = synchronizable // Modify the synchronizable parameter for the query.
+            }
             modifiedParams.shouldReturnData = false              // Ensuring no data is returned.
             let query = baseQuery(from: modifiedParams)
             return SecItemCopyMatching(query as CFDictionary, nil)
